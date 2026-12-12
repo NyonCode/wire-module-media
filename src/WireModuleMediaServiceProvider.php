@@ -14,6 +14,7 @@ use NyonCode\WireCore\Foundation\Routing\RouteGroups;
 use NyonCode\WireCore\Foundation\Setup\RoutesFile;
 use NyonCode\WireCore\Foundation\Setup\SetupRegistry;
 use NyonCode\WireCore\Foundation\View\PageChrome;
+use NyonCode\WireModuleMedia\Console\AssignTenantCommand;
 use NyonCode\WireModuleMedia\Console\MakeThumbnailsCommand;
 use NyonCode\WireModuleMedia\Console\SyncUsageCommand;
 use NyonCode\WireModuleMedia\Contracts\MakesThumbnails;
@@ -22,6 +23,8 @@ use NyonCode\WireModuleMedia\Install\RouteMediaFiles;
 use NyonCode\WireModuleMedia\Livewire\MediaPicker;
 use NyonCode\WireModuleMedia\Routing\MediaRoutes;
 use NyonCode\WireModuleMedia\Support\GdThumbnailer;
+use NyonCode\WireModuleMedia\Support\MediableKeys;
+use NyonCode\WireModuleMedia\Support\MediaTenancy;
 
 /** A module that arrives as a package; see wire-module-users for the shape. */
 class WireModuleMediaServiceProvider extends PackageServiceProvider
@@ -45,6 +48,13 @@ class WireModuleMediaServiceProvider extends PackageServiceProvider
                 // this in one line and nothing else here changes.
                 $this->app->bind(MakesThumbnails::class, GdThumbnailer::class);
 
+                // One per process, so whether the tenant column is migrated is
+                // asked of the schema once rather than on every query.
+                $this->app->singleton(MediaTenancy::class);
+
+                // The same for whether `wire_mediables` holds string keys.
+                $this->app->singleton(MediableKeys::class);
+
                 $this->app->resolving(PluginManager::class, function (PluginManager $manager): void {
                     if (! $manager->has('media')) {
                         $manager->register(new MediaModule);
@@ -66,7 +76,7 @@ class WireModuleMediaServiceProvider extends PackageServiceProvider
                 $this->app->booting(static fn () => MediaRoutes::placeByDefault(RoutesFile::forApplication()));
             })
             ->hasViews()
-            ->hasCommands([MakeThumbnailsCommand::class, SyncUsageCommand::class])
+            ->hasCommands([MakeThumbnailsCommand::class, SyncUsageCommand::class, AssignTenantCommand::class])
             ->bootedPackage(function (): void {
                 // The picker, addressable by name so a Blade file can mount it
                 // without importing a class from a package it does not require.
@@ -79,6 +89,8 @@ class WireModuleMediaServiceProvider extends PackageServiceProvider
                 $this->app->make(PageChrome::class)->add('wire-module-media::picker-modal');
 
                 Bundle::serve('wire-module-media', self::ASSETS_PATH);
+
+                $this->publishOptionalMigrations();
             })
             ->hasAssets('dist', entries: [
                 Bundle::make('wire-media-editor.js'),
@@ -104,6 +116,29 @@ class WireModuleMediaServiceProvider extends PackageServiceProvider
                     });
             })
             ->hasAbout();
+    }
+
+    /**
+     * Migrations an application opts into, each under a tag of its own.
+     *
+     * Kept out of `database/migrations`, so neither the install command nor
+     * `--tag=wire-module-media::migrations` publishes them, and published the
+     * way the toolkit publishes the rest: timestamped once, and the same file
+     * rewritten when the tag is published again.
+     */
+    private function publishOptionalMigrations(): void
+    {
+        if (! $this->app->runningInConsole()) {
+            return;
+        }
+
+        $optional = new Packager;
+        $optional->hasBasePath(__DIR__);
+
+        $this->publishes(
+            $optional->hasMigrations(['update_wire_mediables_table_string_morph_keys.php'], '../database/optional')->getMigrationPublishMapping(),
+            $this->publishTagFormat('string-morph-keys'),
+        );
     }
 
     /**

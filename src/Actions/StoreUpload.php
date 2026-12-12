@@ -4,14 +4,19 @@ declare(strict_types=1);
 
 namespace NyonCode\WireModuleMedia\Actions;
 
+use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use League\Flysystem\FilesystemException;
+use NyonCode\WireModuleMedia\Exceptions\MediaException;
 use NyonCode\WireModuleMedia\Models\Media;
 use NyonCode\WireModuleMedia\Models\MediaFolder;
+use NyonCode\WireModuleMedia\Pages\CreateMedia;
+use NyonCode\WireModuleMedia\Support\DiskFiles;
 use NyonCode\WireModuleMedia\Support\MediaAccess;
+use NyonCode\WireModuleMedia\Support\MediaTenancy;
 use NyonCode\WireModuleMedia\Support\StoredFileFacts;
 use NyonCode\WireModuleMedia\Support\Thumbnails;
 use NyonCode\WireModuleMedia\Support\UploadLimits;
@@ -43,6 +48,8 @@ use Throwable;
  */
 final readonly class StoreUpload
 {
+    public function __construct(private DiskFiles $files = new DiskFiles) {}
+
     /**
      * Store one upload, or answer null when the disk would not take it.
      *
@@ -50,11 +57,14 @@ final readonly class StoreUpload
      * "already in the library" is worth telling a person and is not an error.
      *
      * @throws ValidationException when the file is not one the library takes
-     *                             ({@see UploadLimits}) — refused before a byte is written
+     *                             ({@see UploadLimits}), or there is no tenant
+     *                             for it to belong to — refused before a byte is written
      */
     public function __invoke(UploadedFile $upload, ?MediaFolder $folder = null, ?bool &$duplicate = null): ?Media
     {
         $duplicate = false;
+
+        $this->refuseWithoutTenant();
 
         UploadLimits::check($upload);
 
@@ -71,7 +81,10 @@ final readonly class StoreUpload
             return null;
         }
 
-        return $this->record($disk, $path, $upload->getClientOriginalName(), $folder, $duplicate);
+        // The upload's own temporary file is the same bytes, and reading them
+        // there spares a remote disk the round trip. Stored by this call, so
+        // this call may take it back off the disk.
+        return $this->record($disk, $path, $upload->getClientOriginalName(), $folder, $duplicate, $upload->getRealPath() ?: null, owned: true);
     }
 
     /**
@@ -81,15 +94,43 @@ final readonly class StoreUpload
      * resource's create page has its file stored by `FileUpload` and comes in
      * here, so its rows are hashed, measured, de-duplicated and thumbnailed
      * exactly like the drop zone's.
+     *
+     * On any disk: the bytes are hashed and measured from `$local` when the
+     * caller has them on this server, and otherwise from a copy read through
+     * the disk's stream — never from `Storage::path()`, which on S3 names
+     * nothing.
+     *
+     * **Only a file the caller stored itself is ever deleted** — a refused type,
+     * a duplicate, a row that failed — and the caller says so with `$owned`.
+     * The create page hands in a path from its form state, which the client
+     * writes, so without that a forged path would delete whatever it named.
+     *
+     * @throws ValidationException when the file is not one the library takes,
+     *                             or there is no tenant for it to belong to
      */
-    public function record(string $disk, string $path, string $name, ?MediaFolder $folder = null, ?bool &$duplicate = null): Media
+    public function record(string $disk, string $path, string $name, ?MediaFolder $folder = null, ?bool &$duplicate = null, ?string $local = null, bool $owned = false): Media
     {
         $duplicate = false;
         $storage = Storage::disk($disk);
 
-        UploadLimits::checkStored($storage, $path);
+        // Refused before anything is read or deleted: the path is whatever the
+        // caller holds, and a page asks the same question before it stores
+        // anything ({@see CreateMedia::save()}).
+        $this->refuseWithoutTenant();
 
-        $checksum = StoredFileFacts::checksum($storage->path($path));
+        try {
+            UploadLimits::checkStored($storage, $path);
+        } catch (ValidationException $refused) {
+            $this->discard($storage, $path, $owned);
+
+            throw $refused;
+        }
+
+        // Asked rather than assumed: the create page hands in whatever path its
+        // field dehydrated to, and a disk that lost the file must not throw here.
+        $exists = $path !== '' && $storage->exists($path);
+
+        [$checksum, $width, $height] = $exists ? $this->facts($storage, $path, $local) : [null, null, null];
 
         if ($checksum !== null) {
             $existing = $this->existingCopy($checksum);
@@ -98,19 +139,13 @@ final readonly class StoreUpload
                 // The copy just written is redundant the moment the row it would
                 // have belonged to turns out to exist. Left behind, every repeat
                 // upload would add a file nothing points at.
-                $storage->delete($path);
+                $this->discard($storage, $path, $owned);
 
                 $duplicate = true;
 
                 return $existing;
             }
         }
-
-        [$width, $height] = StoredFileFacts::dimensions($storage->path($path));
-
-        // Asked rather than assumed: the create page hands in whatever path its
-        // field dehydrated to, and a disk that lost the file must not throw here.
-        $exists = $path !== '' && $storage->exists($path);
 
         try {
             $media = Media::create([
@@ -128,7 +163,7 @@ final readonly class StoreUpload
         } catch (Throwable $e) {
             // The bytes are on the disk and no row will ever point at them: on a
             // public disk, a file anybody with the URL can still fetch.
-            $storage->delete($path);
+            $this->discard($storage, $path, $owned);
 
             throw $e;
         }
@@ -140,6 +175,63 @@ final readonly class StoreUpload
         Thumbnails::make($media);
 
         return $media;
+    }
+
+    /**
+     * The checksum and the dimensions, read from a local copy of the bytes.
+     *
+     * A disk that cannot hand them over answers nulls rather than failing the
+     * upload: both facts are conveniences — duplicate detection and a layout
+     * that does not reflow — and the file itself is already stored.
+     *
+     * @return array{0: string|null, 1: int|null, 2: int|null}
+     */
+    private function facts(Filesystem $storage, string $path, ?string $local): array
+    {
+        try {
+            return $this->files->withLocalCopy($storage, $path, static fn (string $source): array => [
+                StoredFileFacts::checksum($source),
+                ...StoredFileFacts::dimensions($source),
+            ], $local);
+        } catch (FilesystemException|MediaException $e) {
+            report($e);
+
+            return [null, null, null];
+        }
+    }
+
+    /**
+     * Take a file this request stored back off the disk — and nothing else.
+     *
+     * `$owned` is the caller saying it wrote the path itself, in this request:
+     * the drop zone's own store call, or the create page's field holding a
+     * fresh upload. Any other path arrived as data — the create page's state is
+     * the client's to write — and deleting it would delete whatever it named:
+     * another tenant's file, a file the library already keeps, a path that
+     * climbs out of the media directory. Such a path is refused and left alone.
+     */
+    private function discard(Filesystem $storage, string $path, bool $owned): void
+    {
+        if ($owned) {
+            $storage->delete($path);
+        }
+    }
+
+    /**
+     * Refuse a file that would belong to no tenant, the way a bad file is refused.
+     *
+     * The library is scoped and no tenant is current — the admin zone of an
+     * application whose tenants live elsewhere. The create would throw on the
+     * attribution and end as a 500; this says what is wrong instead, under the
+     * same `file` key the upload rules use, or the field's own.
+     *
+     * @throws ValidationException
+     */
+    public function refuseWithoutTenant(string $attribute = 'file'): void
+    {
+        if (app(MediaTenancy::class)->missingTenant()) {
+            throw ValidationException::withMessages([$attribute => __('wire-module-media::messages.no_tenant_upload')]);
+        }
     }
 
     /**
